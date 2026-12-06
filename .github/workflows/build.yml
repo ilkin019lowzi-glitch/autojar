@@ -1,0 +1,94 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - '**.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Kodu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: En yeni zip'i bul ve ac
+        id: src
+        run: |
+          set -e
+          DIR=""
+          ZIP=$(git ls-files -z '*.zip' | while IFS= read -r -d '' f; do
+            printf '%s\t%s\n' "$(git log -1 --format=%ct -- "$f")" "$f"
+          done | sort -n | tail -1 | cut -f2-)
+          if [ -n "$ZIP" ]; then
+            echo "Zip: $ZIP"
+            mkdir -p "$RUNNER_TEMP/src"
+            unzip -q "$ZIP" -d "$RUNNER_TEMP/src"
+            GRADLE_FILE=$(find "$RUNNER_TEMP/src" \( -name build.gradle -o -name build.gradle.kts \) \
+              | awk '{print length($0) "\t" $0}' | sort -n | head -1 | cut -f2-)
+            if [ -n "$GRADLE_FILE" ]; then DIR=$(dirname "$GRADLE_FILE"); fi
+          elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+            echo "Zip yok, repo kokundeki proje derlenecek"
+            DIR="$PWD"
+          fi
+          if [ -z "$DIR" ]; then
+            echo "::warning::Derlenecek proje bulunamadi (repoda zip ya da build.gradle yok). Atlaniyor."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Proje klasoru: $DIR"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+            echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: JDK 21 kur
+        if: steps.src.outputs.found == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Gradle kur
+        if: steps.src.outputs.found == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Derle
+        if: steps.src.outputs.found == 'true'
+        env:
+          DIR: ${{ steps.src.outputs.dir }}
+        run: |
+          set -e
+          cd "$DIR"
+          gradle build --no-daemon
+          mkdir -p "$GITHUB_WORKSPACE/jar-out"
+          cp build/libs/*.jar "$GITHUB_WORKSPACE/jar-out/"
+          rm -f "$GITHUB_WORKSPACE"/jar-out/*-sources.jar "$GITHUB_WORKSPACE"/jar-out/*-dev.jar
+          ls -la "$GITHUB_WORKSPACE/jar-out"
+
+      - name: Jar'i yukle (Artifacts)
+        if: steps.src.outputs.found == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jar
+          path: jar-out/*.jar
+          if-no-files-found: error
+
+      - name: Release olustur (telefondan direkt .jar indirmek icin)
+        if: steps.src.outputs.found == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: jar-${{ github.run_number }}
+          name: Jar ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          body: "Kaynak: ${{ steps.src.outputs.zip }}"
+          files: jar-out/*.jar
